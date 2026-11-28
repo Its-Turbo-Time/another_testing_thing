@@ -1,11 +1,11 @@
-# Source status (2026-11-28 21:11 UTC)
+# Source status (2026-11-28 21:19 UTC)
 
 | Source | Status | Threads found | Method | Notes |
 |---|---|---|---|---|
 | Reddit r/ToyotaTundra | BLOCKED | 0 | - | robots.txt disallows /r/ToyotaTundra/search.json - tip: add Reddit API keys (see README) to use the official API |
 | Reddit r/ToyotaTrucks | BLOCKED | 0 | - | robots.txt disallows /r/ToyotaTrucks/search.json - tip: add Reddit API keys (see README) to use the official API |
 | Reddit r/MechanicAdvice | BLOCKED | 0 | - | robots.txt disallows /r/MechanicAdvice/search.json - tip: add Reddit API keys (see README) to use the official API |
-| TundraSolutions | OK | 0 | RSS | no first-gen Tundra section found; used RSS feed (recent threads only) |
-| Tundras.com | OK | 0 | RSS | no first-gen Tundra section found; used RSS feed (recent threads only) |
-| ToyotaNation | OK | 33 | browse 1st-gen section | browsing 1 first-gen section(s) |
-| TundraTalk | OK | 47 | browse 1st-gen section | browsing 1 first-gen section(s) |
+| TundraSolutions | OK | 0 | RSS | no first-gen Tundra section found; used RSS feed (recent threads only). Sections seen: Create thread, Forums, Forum Listing, New Member Introductions, Community Rules, 1Gen-Tundra, 1Gen-Member Mods, Build Threads, Write-ups, 1Gen-Installation Instructions, Tire, Wheel, and Alignment, Engine, Intake, Exhaust, Induction, Intake and Exhaust, Transmission, Mileage and Fuel Economy, Forced Induction, Suspension, Axles, Brakes, Lifting, Lowering, 1Gen-Steering System & General Handling, T-Case, Driveshaft, Diff, Axle, Hub, 1Gen-Brakes, Body (Interior & Exterior), Lighting & General Electrical, 1Gen-Audio & Electronics, Off-Roading, Gen1 Tundra Parts Classifieds - (2000-2006), 2Gen-Tundra, 2Gen-Member Mods, Write-ups, Build Threads, 2Gen-Installation Instructions, Performance Intake & Exhaust Systems, Engine & Drivetrain, Fuel Economy, Forced Induction Systems, 2Gen-Audio & Electronics, 2Gen-Brakes, 2Gen-Steering System & General Handling, Gen2 Tundra Parts Classifieds - (2007-current), 2022+ Tundra, Tundra News, Pricing and Dealers, Toyota TRD Pro |
+| Tundras.com | BLOCKED | 0 | - | could not connect (ConnectTimeout:  by ConnectTimeoutError(<HTTPSConnection(host='www.tundras.com', port=443) at 0x738de42cb140>, 'Connection to www.tundras.com timed out. (connect timeout=30)'))) |
+| ToyotaNation | OK | 31 | browse 1st-gen section | browsing 1 first-gen section(s): https://www.toyotanation.com/forums/tundra-1st-gen-2000%E2%80%932006.77/ |
+| TundraTalk | OK | 46 | browse 1st-gen section | browsing 1 first-gen section(s): https://www.tundratalk.net/forums/first-gen-tundra-2000-2006.32/ |
