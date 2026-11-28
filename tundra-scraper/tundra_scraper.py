@@ -315,11 +315,12 @@ def search_reddit_json(client, keyword, max_pages, status, strict):
 
 # How to spot each issue in a thread TITLE (people word things differently).
 TITLE_PATTERNS = {
-    "frame rust": r"frame|rust|rot(ted|ting)?\b|crossmember|recall|campaign",
+    "frame rust": r"rust|rotted|rotting|crossmember|frame (recall|replace\w*|campaign|rot|crack)",
     "ball joint": r"ball ?joints?|\blbj\b|lower joint",
-    "exhaust manifold": r"manifold|exhaust (leak|tick)|ticking",
+    "exhaust manifold": r"exhaust manifold|manifold (leak|crack|stud|bolt|gasket)|exhaust (leak|tick)|ticking",
     "secondary air pump": r"air (injection|pump)|secondary air|\baip\b|p24[0-9]{2}|p0418|p1443",
-    "4WD front differential": r"front diff|differential|\bdiff\b|\badd\b|4wd|4x4|transfer case",
+    "4WD front differential": (r"front diff\w*|differential|\bdiff\b|\badd\b|actuator|cv axle|front axle|"
+                               r"(4wd|4x4|4 ?lo|4 ?hi)\b.{0,25}(not|won|issue|problem|light|flash|engag|grind|noise|clunk)"),
     "warped rotor": r"rotors?|warp|brake (shudder|pulsat|vibrat)|pulsat|shudder",
 }
 
@@ -327,18 +328,30 @@ FIRST_GEN_SECTION = re.compile(
     r"(1st|first)[ -]?gen|2000\s*[-–]\s*2006|'?00\s*[-–]\s*'?06|gen\s*1", re.I)
 
 
+# Buy/sell posts are not repair advice, so skip them.
+CLASSIFIED = re.compile(
+    r"^\W*(wtb|fs|ft|iso|fs/ft|for sale|sold)\b|for sale|parting out|\bselling\b|\$\s?\d", re.I)
+CLASSIFIED_SECTION = re.compile(r"classified|for sale|marketplace|vendor|wanted|parts? for sale|swap", re.I)
+
+
 def title_matches(keyword, title):
+    if CLASSIFIED.search(title):
+        return False
     return re.search(TITLE_PATTERNS.get(keyword, re.escape(keyword)), title, re.I) is not None
 
 
-def find_first_gen_sections(client, base):
-    """Find the first-gen Tundra section(s), plus their sub-sections."""
+def find_first_gen_sections(client, base, tundra_only_site):
+    """Find the first-gen Tundra section(s), plus their sub-sections.
+    On general Toyota forums (ToyotaNation) the section name must also say "Tundra",
+    otherwise we'd pick up first-gen 4Runners, Supras, etc."""
     soup = BeautifulSoup(client.get(f"{base}/forums/").text, "html.parser")
     sections = []
     for a in soup.select("a[href*='/forums/']"):
         text = a.get_text(" ", strip=True)
         href = urljoin(base, a.get("href", "")).split("?")[0].split("#")[0]
-        if FIRST_GEN_SECTION.search(text) and href.rstrip("/") != f"{base}/forums" and href not in sections:
+        if (FIRST_GEN_SECTION.search(text) and (tundra_only_site or re.search(r"tundra", text, re.I))
+                and not CLASSIFIED_SECTION.search(text)
+                and href.rstrip("/") != f"{base}/forums" and href not in sections):
             sections.append(href)
     # One level down: sub-forums such as "Brakes & Suspension" inside 1st Gen.
     for sec in list(sections):
@@ -348,7 +361,7 @@ def find_first_gen_sections(client, base):
             continue
         for a in sub.select(".node-title a[href*='/forums/'], .subNodeLink[href*='/forums/']"):
             href = urljoin(base, a.get("href", "")).split("?")[0].split("#")[0]
-            if href not in sections:
+            if href not in sections and not CLASSIFIED_SECTION.search(a.get_text(" ", strip=True)):
                 sections.append(href)
     return sections
 
@@ -433,7 +446,7 @@ def crawl_forum(client, name, base, max_pages, status, strict):
     rows = []
     try:
         candidates = {}   # keyword -> [(title, url, date)]
-        sections = find_first_gen_sections(client, base)
+        sections = find_first_gen_sections(client, base, "tundra" in base.lower())
         if sections:
             status.note(name, f"browsing {len(sections)} first-gen section(s)")
             listed = []
