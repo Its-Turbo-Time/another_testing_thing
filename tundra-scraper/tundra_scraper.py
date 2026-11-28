@@ -325,7 +325,7 @@ TITLE_PATTERNS = {
 }
 
 FIRST_GEN_SECTION = re.compile(
-    r"(1st|first)[ -]?gen|2000\s*[-–]\s*2006|'?00\s*[-–]\s*'?06|gen\s*1", re.I)
+    r"(1st|first)[ -]?gen|\b1[ -]?gen\b|2000\s*[-–]\s*2006|'?00\s*[-–]\s*'?06|gen\s*1", re.I)
 
 
 # Buy/sell posts are not repair advice, so skip them.
