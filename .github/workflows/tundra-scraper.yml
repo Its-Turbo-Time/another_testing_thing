@@ -1,0 +1,62 @@
+# Runs the Tundra problem finder on GitHub's computers (no laptop needed).
+# It runs:
+#   - automatically whenever the script changes,
+#   - every Monday morning,
+#   - or whenever you tap "Run workflow" on the Actions tab (works from a phone browser).
+# Results are committed back into tundra-scraper/results/ and also attached to the run.
+name: Tundra scraper
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_pages:
+        description: "Result pages per search (1 = quick, 3 = thorough)"
+        default: "3"
+  schedule:
+    - cron: "17 13 * * 1"
+  push:
+    paths:
+      - "tundra-scraper/*.py"
+      - ".github/workflows/tundra-scraper.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install libraries
+        run: pip install requests beautifulsoup4 praw
+
+      - name: Run scraper
+        env:
+          # Optional. Add these under Settings > Secrets and variables > Actions.
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+        run: |
+          cd tundra-scraper
+          python tundra_scraper.py --max-pages "${{ github.event.inputs.max_pages || '3' }}" || echo "::warning::Scraper found no results - see results/source_status.md"
+          cat results/source_status.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach results to this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: tundra-results
+          path: tundra-scraper/results/
+
+      - name: Save results into the repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add tundra-scraper/results
+          git diff --cached --quiet && exit 0
+          git commit -m "Update Tundra scraper results"
+          git push

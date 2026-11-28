@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""
+Tundra Problem Finder
+=====================
+Searches Reddit and Toyota truck forums for common problems, fixes and
+preventive-maintenance tips on 2005-2006 Toyota Tundra (Double Cab 4WD).
+
+HOW IT WORKS (plain language)
+-----------------------------
+1. For every "issue keyword" (frame rust, ball joint, ...) it searches each source.
+2. For every thread it finds, it opens the thread and grabs the best 3-5 replies
+   (most upvoted / most liked, or the longest if there are no votes).
+3. It pulls out the sentences in those replies that sound like a fix or
+   prevention tip ("replaced...", "spray it with...", "torque to...").
+4. It writes everything to:
+      results/tundra_results.csv   (open in Excel / Google Sheets)
+      results/tundra_results.md    (readable table, e.g. on GitHub)
+      results/source_status.md     (which sites worked, which blocked us, and why)
+
+It is polite: it checks each site's robots.txt, waits 2+ seconds between
+requests, and stops on a site if the site says "slow down" or "go away".
+
+REDDIT: two ways to connect
+---------------------------
+* With no setup, it uses Reddit's public ".json" pages.
+* If you set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET (see README.md), it uses
+  the official API through PRAW instead, which Reddit blocks far less often.
+
+RUN IT
+------
+    pip install requests beautifulsoup4 praw
+    python tundra_scraper.py                 # normal run
+    python tundra_scraper.py --max-pages 1   # quicker, first page of results only
+"""
+
+import argparse
+import csv
+import datetime as dt
+import os
+import re
+import sys
+import time
+import urllib.robotparser
+from urllib.parse import quote_plus, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+# ---------------------------------------------------------------------------
+# SETTINGS: change these to change what gets searched
+# ---------------------------------------------------------------------------
+
+KEYWORDS = [
+    "frame rust",
+    "ball joint",
+    "exhaust manifold",
+    "secondary air pump",
+    "4WD front differential",
+    "warped rotor",
+]
+
+SUBREDDITS = ["ToyotaTundra", "ToyotaTrucks", "MechanicAdvice"]
+
+# All four of these forums run XenForo forum software, so one handler
+# covers them all.
+FORUMS = {
+    "TundraSolutions": "https://www.tundrasolutions.com",
+    "Tundras.com": "https://www.tundras.com",
+    "ToyotaNation": "https://www.toyotanation.com",
+    "TundraTalk": "https://www.tundratalk.net",
+}
+
+USER_AGENT = "python:tundra-problem-finder:v1.0 (personal maintenance research)"
+DELAY_SECONDS = 2.0      # pause between requests to the same site
+TOP_REPLIES = 5          # how many replies to read per thread
+MAX_THREADS_PER_SEARCH = 15
+
+# A thread counts as "about my truck" if it mentions one of these.
+# 2005-2006 Tundras are "first generation" (2000-2006), so those terms count too.
+YEAR_PATTERN = re.compile(
+    r"\b(2005|2006|'0[56]|\b0[56]\b|first[- ]gen|1st[- ]gen|gen ?1|2000-2006|2004-2006)\b",
+    re.I,
+)
+
+# Words that suggest a sentence is describing a fix or prevention tip.
+FIX_WORDS = re.compile(
+    r"\b(replac\w*|fix\w*|repair\w*|install\w*|swap\w*|torque\w*|grease\w*|"
+    r"spray\w*|fluid ?film|woolwax|undercoat\w*|rust ?proof\w*|wire ?brush\w*|"
+    r"recall\w*|warranty|tsb|bypass\w*|delete|clean\w*|flush\w*|change\w*|"
+    r"inspect\w*|check\w*|resurfac\w*|turn(ed)? the rotors|upgrade\w*|"
+    r"oem|aftermarket|part ?number|stud\w*|bolt\w*|weld\w*|prevent\w*|"
+    r"every \d|miles|should|recommend\w*|i'?d|make sure)\b",
+    re.I,
+)
+
+OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+
+# ---------------------------------------------------------------------------
+# A polite web client: robots.txt + delays + clear error reporting
+# ---------------------------------------------------------------------------
+
+
+class SiteBlocked(Exception):
+    """Raised when a site refuses us, so we stop hitting it and report why."""
+
+
+class PoliteClient:
+    def __init__(self, delay=DELAY_SECONDS):
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = USER_AGENT
+        self.delay = delay
+        self.last_hit = {}       # host -> time of last request
+        self.robots = {}         # host -> RobotFileParser (or None if unreadable)
+
+    def _wait_turn(self, host):
+        wait = self.delay - (time.time() - self.last_hit.get(host, 0))
+        if wait > 0:
+            time.sleep(wait)
+        self.last_hit[host] = time.time()
+
+    def allowed(self, url):
+        """Check the site's robots.txt rules for this URL."""
+        p = urlparse(url)
+        host = p.netloc
+        if host not in self.robots:
+            rp = urllib.robotparser.RobotFileParser()
+            try:
+                self._wait_turn(host)
+                r = self.session.get(f"{p.scheme}://{host}/robots.txt", timeout=20)
+                if r.status_code == 200:
+                    rp.parse(r.text.splitlines())
+                    # Honour a Crawl-delay if the site asks for one.
+                    cd = rp.crawl_delay(USER_AGENT) or rp.crawl_delay("*")
+                    if cd and cd > self.delay:
+                        self.delay = min(float(cd), 15.0)
+                else:
+                    rp.parse([])  # no robots.txt = everything allowed
+            except requests.RequestException:
+                rp = None
+            self.robots[host] = rp
+        rp = self.robots[host]
+        return True if rp is None else rp.can_fetch(USER_AGENT, url)
+
+    def get(self, url, **kw):
+        if not self.allowed(url):
+            raise SiteBlocked(f"robots.txt disallows {urlparse(url).path}")
+        host = urlparse(url).netloc
+        for attempt in range(3):
+            self._wait_turn(host)
+            try:
+                r = self.session.get(url, timeout=30, **kw)
+            except requests.RequestException as e:
+                if attempt == 2:
+                    raise SiteBlocked(f"could not connect ({type(e).__name__}: {str(e)[-160:]})")
+                time.sleep(5 * (attempt + 1))
+                continue
+            if r.status_code == 429:           # "too many requests": back off
+                time.sleep(int(r.headers.get("Retry-After", 30)))
+                continue
+            if r.status_code in (401, 403):
+                raise SiteBlocked(f"HTTP {r.status_code}: site refused access (anti-bot or login required)")
+            if r.status_code >= 500:
+                time.sleep(5 * (attempt + 1))
+                continue
+            return r
+        raise SiteBlocked(f"gave up after repeated errors (last HTTP {r.status_code})")
+
+
+# ---------------------------------------------------------------------------
+# Turning replies into a short "fix / prevention" summary
+# ---------------------------------------------------------------------------
+
+
+def summarize_fixes(texts, keyword, max_chars=400):
+    """Pick the sentences from the replies that sound like fixes or tips."""
+    picked = []
+    kw_words = [w.lower() for w in keyword.split() if len(w) > 2]
+    for text in texts:
+        text = re.sub(r"\s+", " ", text or "").strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", text):
+            s = sentence.strip()
+            if not (25 <= len(s) <= 300):
+                continue
+            score = len(FIX_WORDS.findall(s)) + 2 * sum(w in s.lower() for w in kw_words)
+            if score >= 2:
+                picked.append((score, s))
+    picked.sort(key=lambda x: -x[0])
+    out, seen = [], set()
+    for _, s in picked:
+        if s.lower() in seen:
+            continue
+        seen.add(s.lower())
+        if sum(len(x) for x in out) + len(s) > max_chars:
+            break
+        out.append(s)
+    return " | ".join(out) if out else "(no clear fix mentioned in top replies)"
+
+
+def make_row(source, title, url, date, keyword, reply_texts):
+    return {
+        "Source": source,
+        "Thread Title": title.strip(),
+        "URL": url,
+        "Date": date,
+        "Issue Keyword": keyword,
+        "Summary of Fix/Prevention Mentioned": summarize_fixes(reply_texts, keyword),
+    }
+
+
+# ---------------------------------------------------------------------------
+# REDDIT
+# ---------------------------------------------------------------------------
+
+
+def reddit_query(sub, keyword):
+    q = f'"{keyword}"'
+    if sub != "ToyotaTundra":       # other subs cover every truck, so add "tundra"
+        q += " tundra"
+    return q
+
+
+def search_reddit_praw(keyword, max_pages, status, strict):
+    """Official API route (used when REDDIT_CLIENT_ID/SECRET are set)."""
+    import praw
+
+    reddit = praw.Reddit(
+        client_id=os.environ["REDDIT_CLIENT_ID"],
+        client_secret=os.environ["REDDIT_CLIENT_SECRET"],
+        user_agent=USER_AGENT,
+    )
+    rows = []
+    for sub in SUBREDDITS:
+        label = f"Reddit r/{sub}"
+        try:
+            results = reddit.subreddit(sub).search(
+                reddit_query(sub, keyword), sort="relevance", time_filter="all",
+                limit=max_pages * 25,   # PRAW pages through results for us
+            )
+            kept = 0
+            for post in results:
+                post.comment_sort = "top"
+                post.comments.replace_more(limit=0)
+                top = sorted(post.comments, key=lambda c: -c.score)[:TOP_REPLIES]
+                blob = " ".join([post.title, post.selftext] + [c.body for c in top])
+                if strict and not YEAR_PATTERN.search(blob):
+                    continue
+                rows.append(make_row(
+                    label, post.title, "https://www.reddit.com" + post.permalink,
+                    dt.datetime.fromtimestamp(post.created_utc, dt.timezone.utc).strftime("%Y-%m-%d"),
+                    keyword, [post.selftext] + [c.body for c in top]))
+                kept += 1
+                if kept >= MAX_THREADS_PER_SEARCH:
+                    break
+                time.sleep(1)
+            status.ok(label, kept)
+        except Exception as e:  # noqa: BLE001 - report anything that goes wrong
+            status.fail(label, f"{type(e).__name__}: {e}")
+    return rows
+
+
+def search_reddit_json(client, keyword, max_pages, status, strict):
+    """No-setup route: Reddit's public .json search pages."""
+    rows = []
+    for sub in SUBREDDITS:
+        label = f"Reddit r/{sub}"
+        if status.is_blocked(label):
+            continue
+        try:
+            after, kept = None, 0
+            for _page in range(max_pages):           # pagination
+                url = (f"https://www.reddit.com/r/{sub}/search.json?q="
+                       f"{quote_plus(reddit_query(sub, keyword))}"
+                       f"&restrict_sr=1&sort=relevance&t=all&limit=25")
+                if after:
+                    url += f"&after={after}"
+                data = client.get(url).json()["data"]
+                for child in data["children"]:
+                    p = child["data"]
+                    c_url = f"https://www.reddit.com{p['permalink'].rstrip('/')}.json?sort=top&limit=20"
+                    comments = []
+                    try:
+                        listing = client.get(c_url).json()[1]["data"]["children"]
+                        comments = [c["data"] for c in listing if c["kind"] == "t1"]
+                    except (SiteBlocked, ValueError, KeyError, IndexError):
+                        pass
+                    top = sorted(comments, key=lambda c: -c.get("score", 0))[:TOP_REPLIES]
+                    bodies = [c.get("body", "") for c in top]
+                    blob = " ".join([p["title"], p.get("selftext", "")] + bodies)
+                    if strict and not YEAR_PATTERN.search(blob):
+                        continue
+                    rows.append(make_row(
+                        label, p["title"], "https://www.reddit.com" + p["permalink"],
+                        dt.datetime.fromtimestamp(p["created_utc"], dt.timezone.utc).strftime("%Y-%m-%d"),
+                        keyword, [p.get("selftext", "")] + bodies))
+                    kept += 1
+                    if kept >= MAX_THREADS_PER_SEARCH:
+                        break
+                after = data.get("after")
+                if not after or kept >= MAX_THREADS_PER_SEARCH:
+                    break
+            status.ok(label, kept)
+        except SiteBlocked as e:
+            status.block(label, str(e) + " - tip: add Reddit API keys (see README) to use the official API")
+        except (ValueError, KeyError) as e:
+            status.fail(label, f"unexpected response format ({e})")
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# FORUMS (XenForo)
+# ---------------------------------------------------------------------------
+
+
+def forum_thread_links_from_search(client, base, keyword, max_pages):
+    """Use the forum's own public search page, if robots.txt allows it."""
+    links = []
+    for page in range(1, max_pages + 1):     # pagination
+        url = f"{base}/search/search?keywords={quote_plus(keyword + ' tundra')}&o=relevance"
+        if page > 1:
+            url += f"&page={page}"
+        r = client.get(url)
+        if r.status_code != 200:
+            break
+        soup = BeautifulSoup(r.text, "html.parser")
+        found = 0
+        for a in soup.select(".contentRow-title a[href*='/threads/'], h3 a[href*='/threads/']"):
+            href = urljoin(base, a["href"].split("#")[0])
+            href = re.sub(r"(/threads/[^/]+/).*", r"\1", href)   # strip /post-123, /page-2
+            if href not in links:
+                links.append(href)
+                found += 1
+        if found == 0 or not soup.select_one("a.pageNav-jump--next"):
+            break
+    return links
+
+
+def forum_thread_links_from_rss(client, base, keyword):
+    """Fallback: the site-wide RSS feed (only covers recent threads)."""
+    r = client.get(f"{base}/forums/-/index.rss")
+    if r.status_code != 200:
+        return []
+    soup = BeautifulSoup(r.text, "html.parser")
+    links = []
+    kw = keyword.lower()
+    for item in soup.find_all("item"):
+        title = item.title.get_text() if item.title else ""
+        desc = item.description.get_text() if item.description else ""
+        link = item.find("link")
+        link = link.get_text(strip=True) if link else (item.guid.get_text() if item.guid else "")
+        if kw in (title + " " + desc).lower() and link:
+            links.append(link)
+    return links
+
+
+def read_forum_thread(client, url):
+    """Open a thread and return (title, date, [best reply texts], full_text)."""
+    soup = BeautifulSoup(client.get(url).text, "html.parser")
+    h1 = soup.select_one("h1.p-title-value") or soup.find("h1")
+    title = h1.get_text(" ", strip=True) if h1 else url
+    posts = []
+    for art in soup.select("article.message"):
+        body = art.select_one(".bbWrapper")
+        if not body:
+            continue
+        for quote in body.select("blockquote, .bbCodeBlock--quote"):
+            quote.decompose()              # drop quoted text so we don't double count
+        text = body.get_text(" ", strip=True)
+        t = art.select_one("time")
+        date = (t.get("datetime", "")[:10] if t else "")
+        likes = 0
+        bar = art.select_one(".reactionsBar, .likesBar")
+        if bar:
+            nums = re.findall(r"(\d+)\s+others?", bar.get_text(" "))
+            names = bar.select("a.reactionsBar-link bdi, a.username")
+            likes = len(names) + (int(nums[0]) if nums else 0)
+        posts.append({"text": text, "date": date, "likes": likes})
+    if not posts:
+        return title, "", [], ""
+    first, replies = posts[0], posts[1:]
+    # Best replies: most likes first; if nobody liked anything, the most detailed.
+    replies.sort(key=lambda p: (p["likes"], len(p["text"])), reverse=True)
+    top = [first["text"]] + [p["text"] for p in replies[:TOP_REPLIES]]
+    full = " ".join(p["text"] for p in posts)
+    return title, first["date"], top, full
+
+
+def search_forum(client, name, base, keyword, max_pages, status, strict):
+    if status.is_blocked(name):
+        return []
+    rows = []
+    try:
+        method = "search page"
+        try:
+            links = forum_thread_links_from_search(client, base, keyword, max_pages)
+        except SiteBlocked as e:
+            if "robots" not in str(e) and "HTTP 40" not in str(e):
+                raise
+            status.note(name, f"search page unavailable ({e}); fell back to RSS feed (recent threads only)")
+            method = "RSS"
+            links = forum_thread_links_from_rss(client, base, keyword)
+        kept = 0
+        for link in links[: MAX_THREADS_PER_SEARCH * 2]:
+            try:
+                title, date, top, full = read_forum_thread(client, link)
+            except SiteBlocked as e:
+                status.note(name, f"could not open a thread: {e}")
+                continue
+            if strict and not YEAR_PATTERN.search(title + " " + full):
+                continue
+            rows.append(make_row(name, title, link, date, keyword, top))
+            kept += 1
+            if kept >= MAX_THREADS_PER_SEARCH:
+                break
+        status.ok(name, kept, method)
+    except SiteBlocked as e:
+        status.block(name, str(e))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Keeping track of what worked, so nothing fails silently
+# ---------------------------------------------------------------------------
+
+
+class Status:
+    def __init__(self):
+        self.data = {}   # label -> dict
+
+    def _get(self, label):
+        return self.data.setdefault(label, {"rows": 0, "state": "OK", "notes": [], "methods": set()})
+
+    def ok(self, label, n, method=None):
+        d = self._get(label)
+        d["rows"] += n
+        if method:
+            d["methods"].add(method)
+
+    def block(self, label, why):
+        d = self._get(label)
+        d["state"] = "BLOCKED"
+        d["notes"].append(why)
+        print(f"  !! {label} BLOCKED: {why}", flush=True)
+
+    def fail(self, label, why):
+        d = self._get(label)
+        if d["state"] == "OK":
+            d["state"] = "ERROR"
+        d["notes"].append(why)
+        print(f"  !! {label} error: {why}", flush=True)
+
+    def note(self, label, msg):
+        d = self._get(label)
+        if msg not in d["notes"]:
+            d["notes"].append(msg)
+            print(f"  -- {label}: {msg}", flush=True)
+
+    def is_blocked(self, label):
+        return self.data.get(label, {}).get("state") == "BLOCKED"
+
+    def markdown(self):
+        lines = ["| Source | Status | Threads found | Method | Notes |", "|---|---|---|---|---|"]
+        for label, d in self.data.items():
+            notes = "; ".join(d["notes"][:3]).replace("|", "/") or "-"
+            lines.append(f"| {label} | {d['state']} | {d['rows']} | "
+                         f"{', '.join(sorted(d['methods'])) or '-'} | {notes} |")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Saving results
+# ---------------------------------------------------------------------------
+
+COLUMNS = ["Source", "Thread Title", "URL", "Date", "Issue Keyword",
+           "Summary of Fix/Prevention Mentioned"]
+
+
+def save(rows, status, mode):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    # Same thread found under two keywords? Keep one row per thread+keyword.
+    seen, unique = set(), []
+    for r in rows:
+        key = (r["URL"], r["Issue Keyword"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    unique.sort(key=lambda r: (r["Issue Keyword"], r["Source"], r["Date"]))
+
+    with open(os.path.join(OUT_DIR, "tundra_results.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=COLUMNS)
+        w.writeheader()
+        w.writerows(unique)
+
+    def cell(s):
+        return str(s).replace("|", "/").replace("\n", " ")
+
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    md = [f"# 2005-2006 Toyota Tundra: problems & fixes", "",
+          f"_Generated {now} - {len(unique)} threads - Reddit mode: {mode}_", ""]
+    for kw in KEYWORDS:
+        group = [r for r in unique if r["Issue Keyword"] == kw]
+        md += [f"## {kw} ({len(group)})", ""]
+        if not group:
+            md += ["_No matching threads found._", ""]
+            continue
+        md += ["| " + " | ".join(COLUMNS) + " |", "|" + "---|" * len(COLUMNS)]
+        for r in group:
+            r2 = dict(r)
+            r2["URL"] = f"[link]({r['URL']})"
+            md.append("| " + " | ".join(cell(r2[c]) for c in COLUMNS) + " |")
+        md.append("")
+    with open(os.path.join(OUT_DIR, "tundra_results.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(md))
+
+    with open(os.path.join(OUT_DIR, "source_status.md"), "w", encoding="utf-8") as f:
+        f.write(f"# Source status ({now})\n\n{status.markdown()}\n")
+    return unique
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--max-pages", type=int, default=3, help="result pages per search (default 3)")
+    ap.add_argument("--loose", action="store_true",
+                    help="keep threads even if they never mention 2005/2006/first-gen")
+    ap.add_argument("--skip-reddit", action="store_true")
+    ap.add_argument("--skip-forums", action="store_true")
+    args = ap.parse_args()
+    strict = not args.loose
+
+    client = PoliteClient()
+    status = Status()
+    rows = []
+    use_praw = bool(os.environ.get("REDDIT_CLIENT_ID") and os.environ.get("REDDIT_CLIENT_SECRET"))
+    mode = "official API (PRAW)" if use_praw else "public .json pages"
+
+    for kw in KEYWORDS:
+        print(f"\n=== Searching: {kw} ===", flush=True)
+        if not args.skip_reddit:
+            print(f"  Reddit ({mode})...", flush=True)
+            if use_praw:
+                rows += search_reddit_praw(kw, args.max_pages, status, strict)
+            else:
+                rows += search_reddit_json(client, kw, args.max_pages, status, strict)
+        if not args.skip_forums:
+            for name, base in FORUMS.items():
+                print(f"  {name}...", flush=True)
+                rows += search_forum(client, name, base, kw, args.max_pages, status, strict)
+
+    unique = save(rows, status, mode)
+    print("\n" + "=" * 60)
+    print(f"Done. {len(unique)} threads saved to {OUT_DIR}/")
+    print(status.markdown())
+    if not unique:
+        print("\nNo results at all - see the Notes column above for why.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
