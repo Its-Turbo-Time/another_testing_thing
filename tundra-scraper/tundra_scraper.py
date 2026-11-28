@@ -309,47 +309,91 @@ def search_reddit_json(client, keyword, max_pages, status, strict):
 # ---------------------------------------------------------------------------
 # FORUMS (XenForo)
 # ---------------------------------------------------------------------------
+# These forums forbid robots from using their search page, so instead we do
+# what a person would do: open the "1st Gen Tundra (2000-2006)" section,
+# page through the list of threads, and open the ones whose titles match.
+
+# How to spot each issue in a thread TITLE (people word things differently).
+TITLE_PATTERNS = {
+    "frame rust": r"frame|rust|rot(ted|ting)?\b|crossmember|recall|campaign",
+    "ball joint": r"ball ?joints?|\blbj\b|lower joint",
+    "exhaust manifold": r"manifold|exhaust (leak|tick)|ticking",
+    "secondary air pump": r"air (injection|pump)|secondary air|\baip\b|p24[0-9]{2}|p0418|p1443",
+    "4WD front differential": r"front diff|differential|\bdiff\b|\badd\b|4wd|4x4|transfer case",
+    "warped rotor": r"rotors?|warp|brake (shudder|pulsat|vibrat)|pulsat|shudder",
+}
+
+FIRST_GEN_SECTION = re.compile(
+    r"(1st|first)[ -]?gen|2000\s*[-–]\s*2006|'?00\s*[-–]\s*'?06|gen\s*1", re.I)
 
 
-def forum_thread_links_from_search(client, base, keyword, max_pages):
-    """Use the forum's own public search page, if robots.txt allows it."""
-    links = []
-    for page in range(1, max_pages + 1):     # pagination
-        url = f"{base}/search/search?keywords={quote_plus(keyword + ' tundra')}&o=relevance"
-        if page > 1:
-            url += f"&page={page}"
-        r = client.get(url)
+def title_matches(keyword, title):
+    return re.search(TITLE_PATTERNS.get(keyword, re.escape(keyword)), title, re.I) is not None
+
+
+def find_first_gen_sections(client, base):
+    """Find the first-gen Tundra section(s), plus their sub-sections."""
+    soup = BeautifulSoup(client.get(f"{base}/forums/").text, "html.parser")
+    sections = []
+    for a in soup.select("a[href*='/forums/']"):
+        text = a.get_text(" ", strip=True)
+        href = urljoin(base, a.get("href", "")).split("?")[0].split("#")[0]
+        if FIRST_GEN_SECTION.search(text) and href.rstrip("/") != f"{base}/forums" and href not in sections:
+            sections.append(href)
+    # One level down: sub-forums such as "Brakes & Suspension" inside 1st Gen.
+    for sec in list(sections):
+        try:
+            sub = BeautifulSoup(client.get(sec).text, "html.parser")
+        except SiteBlocked:
+            continue
+        for a in sub.select(".node-title a[href*='/forums/'], .subNodeLink[href*='/forums/']"):
+            href = urljoin(base, a.get("href", "")).split("?")[0].split("#")[0]
+            if href not in sections:
+                sections.append(href)
+    return sections
+
+
+def list_section_threads(client, section_url, max_pages):
+    """Page through a section's thread list. Returns [(title, url, date)]."""
+    threads = []
+    for page in range(1, max_pages + 1):      # pagination
+        url = section_url if page == 1 else section_url.rstrip("/") + f"/page-{page}"
+        try:
+            r = client.get(url)
+        except SiteBlocked:
+            break
         if r.status_code != 200:
             break
         soup = BeautifulSoup(r.text, "html.parser")
+        items = soup.select(".structItem--thread") or soup.select("[class*='structItem']")
         found = 0
-        for a in soup.select(".contentRow-title a[href*='/threads/'], h3 a[href*='/threads/']"):
-            href = urljoin(base, a["href"].split("#")[0])
-            href = re.sub(r"(/threads/[^/]+/).*", r"\1", href)   # strip /post-123, /page-2
-            if href not in links:
-                links.append(href)
-                found += 1
-        if found == 0 or not soup.select_one("a.pageNav-jump--next"):
+        for item in items:
+            a = item.select_one(".structItem-title a[href*='/threads/']") or item.select_one("a[href*='/threads/']")
+            if not a:
+                continue
+            href = re.sub(r"(/threads/[^/]+/).*", r"\1", urljoin(section_url, a["href"]))
+            t = item.select_one("time")
+            date = t.get("datetime", "")[:10] if t else ""
+            threads.append((a.get_text(" ", strip=True), href, date))
+            found += 1
+        if found == 0 or not soup.select_one("a.pageNav-jump--next, link[rel=next]"):
             break
-    return links
+    return threads
 
 
 def forum_thread_links_from_rss(client, base, keyword):
-    """Fallback: the site-wide RSS feed (only covers recent threads)."""
+    """Last resort: the site-wide RSS feed (only covers recent threads)."""
     r = client.get(f"{base}/forums/-/index.rss")
     if r.status_code != 200:
         return []
     soup = BeautifulSoup(r.text, "html.parser")
-    links = []
-    kw = keyword.lower()
+    out = []
     for item in soup.find_all("item"):
         title = item.title.get_text() if item.title else ""
-        desc = item.description.get_text() if item.description else ""
-        link = item.find("link")
-        link = link.get_text(strip=True) if link else (item.guid.get_text() if item.guid else "")
-        if kw in (title + " " + desc).lower() and link:
-            links.append(link)
-    return links
+        guid = item.guid.get_text(strip=True) if item.guid else ""
+        if guid and title_matches(keyword, title) and re.search(r"tundra", title, re.I):
+            out.append((title, guid, ""))
+    return out
 
 
 def read_forum_thread(client, url):
@@ -358,8 +402,8 @@ def read_forum_thread(client, url):
     h1 = soup.select_one("h1.p-title-value") or soup.find("h1")
     title = h1.get_text(" ", strip=True) if h1 else url
     posts = []
-    for art in soup.select("article.message"):
-        body = art.select_one(".bbWrapper")
+    for art in soup.select("article.message, [data-content^='post-']"):
+        body = art.select_one(".bbWrapper, .message-body")
         if not body:
             continue
         for quote in body.select("blockquote, .bbCodeBlock--quote"):
@@ -384,34 +428,49 @@ def read_forum_thread(client, url):
     return title, first["date"], top, full
 
 
-def search_forum(client, name, base, keyword, max_pages, status, strict):
-    if status.is_blocked(name):
-        return []
+def crawl_forum(client, name, base, max_pages, status, strict):
+    """Search one forum for every keyword. Returns result rows."""
     rows = []
     try:
-        method = "search page"
-        try:
-            links = forum_thread_links_from_search(client, base, keyword, max_pages)
-        except SiteBlocked as e:
-            if "robots" not in str(e) and "HTTP 40" not in str(e):
-                raise
-            status.note(name, f"search page unavailable ({e}); fell back to RSS feed (recent threads only)")
-            method = "RSS"
-            links = forum_thread_links_from_rss(client, base, keyword)
-        kept = 0
-        for link in links[: MAX_THREADS_PER_SEARCH * 2]:
-            try:
-                title, date, top, full = read_forum_thread(client, link)
-            except SiteBlocked as e:
-                status.note(name, f"could not open a thread: {e}")
-                continue
-            if strict and not YEAR_PATTERN.search(title + " " + full):
-                continue
-            rows.append(make_row(name, title, link, date, keyword, top))
-            kept += 1
-            if kept >= MAX_THREADS_PER_SEARCH:
-                break
-        status.ok(name, kept, method)
+        candidates = {}   # keyword -> [(title, url, date)]
+        sections = find_first_gen_sections(client, base)
+        if sections:
+            status.note(name, f"browsing {len(sections)} first-gen section(s)")
+            listed = []
+            for sec in sections:
+                listed += list_section_threads(client, sec, max_pages)
+            for kw in KEYWORDS:
+                candidates[kw] = [t for t in listed if title_matches(kw, t[0])]
+            method, in_first_gen = "browse 1st-gen section", True
+        else:
+            status.note(name, "no first-gen Tundra section found; used RSS feed (recent threads only)")
+            for kw in KEYWORDS:
+                candidates[kw] = forum_thread_links_from_rss(client, base, kw)
+            method, in_first_gen = "RSS", False
+
+        opened = {}   # url -> thread data, so a thread matching 2 keywords is read once
+        for kw in KEYWORDS:
+            kept = 0
+            for title, link, date in candidates[kw]:
+                if kept >= MAX_THREADS_PER_SEARCH:
+                    break
+                if link not in opened:
+                    try:
+                        opened[link] = read_forum_thread(client, link)
+                    except SiteBlocked as e:
+                        status.note(name, f"could not open a thread: {e}")
+                        opened[link] = None
+                data = opened[link]
+                if not data:
+                    continue
+                t_title, t_date, top, full = data
+                # Threads in the 1st-gen section are already about 2000-2006 trucks.
+                if strict and not in_first_gen and not YEAR_PATTERN.search(t_title + " " + full):
+                    continue
+                rows.append(make_row(name, t_title or title, link, t_date or date, kw, top))
+                kept += 1
+            print(f"  {name} / {kw}: {kept} threads", flush=True)
+            status.ok(name, kept, method)
     except SiteBlocked as e:
         status.block(name, str(e))
     return rows
@@ -524,6 +583,8 @@ def save(rows, status, mode):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--max-pages", type=int, default=3, help="result pages per search (default 3)")
+    ap.add_argument("--forum-pages", type=int, default=25,
+                    help="thread-list pages to read per forum section (default 25)")
     ap.add_argument("--loose", action="store_true",
                     help="keep threads even if they never mention 2005/2006/first-gen")
     ap.add_argument("--skip-reddit", action="store_true")
@@ -537,18 +598,17 @@ def main():
     use_praw = bool(os.environ.get("REDDIT_CLIENT_ID") and os.environ.get("REDDIT_CLIENT_SECRET"))
     mode = "official API (PRAW)" if use_praw else "public .json pages"
 
-    for kw in KEYWORDS:
-        print(f"\n=== Searching: {kw} ===", flush=True)
-        if not args.skip_reddit:
-            print(f"  Reddit ({mode})...", flush=True)
+    if not args.skip_reddit:
+        for kw in KEYWORDS:
+            print(f"\n=== Reddit ({mode}): {kw} ===", flush=True)
             if use_praw:
                 rows += search_reddit_praw(kw, args.max_pages, status, strict)
             else:
                 rows += search_reddit_json(client, kw, args.max_pages, status, strict)
-        if not args.skip_forums:
-            for name, base in FORUMS.items():
-                print(f"  {name}...", flush=True)
-                rows += search_forum(client, name, base, kw, args.max_pages, status, strict)
+    if not args.skip_forums:
+        for name, base in FORUMS.items():
+            print(f"\n=== Forum: {name} ===", flush=True)
+            rows += crawl_forum(client, name, base, args.forum_pages, status, strict)
 
     unique = save(rows, status, mode)
     print("\n" + "=" * 60)

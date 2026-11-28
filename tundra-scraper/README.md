@@ -42,14 +42,25 @@ Each run commits fresh results into `results/`. A short status table is also sho
 
 ### How each forum is searched
 
-All four forums run the same forum software (XenForo). The script first tries the forum's own
-search page. If `robots.txt` forbids that, or the site requires a login, it falls back to the
-site's public **RSS feed**. RSS only covers recent threads, so you'll see fewer results from that site.
+All four forums run the same forum software (XenForo), and their robots.txt rules forbid robots
+from using the search page. So the script does what a person would do instead:
+
+1. It opens the forum's list of sections and finds the **1st Gen Tundra (2000–2006)** section and its sub-sections.
+2. It pages through the thread lists (up to 25 pages per section).
+3. It opens threads whose **titles** match an issue. It also matches common variations, for example
+   "AIP", "P2440" or "air injection" for the secondary air pump, and "rotors", "shudder" or "pulsing" for warped rotors.
+   You can edit these in `TITLE_PATTERNS` inside the script.
+
+If a forum has no first-gen section, it falls back to the RSS feed (recent threads only).
+
+### Why Reddit needs keys
+
+Reddit's robots.txt forbids all automated tools from its public pages, so without keys
+the script will (correctly) report Reddit as BLOCKED. The official API is the permitted route.
 
 ## Optional: Reddit API keys (more reliable Reddit results)
 
-Without keys, the script uses Reddit's public `.json` pages. Reddit often blocks these from
-cloud servers like GitHub's. If `source_status.md` shows Reddit as **BLOCKED**, add keys:
+Without keys, Reddit results will be empty (see above). To add keys:
 
 1. Log into Reddit and go to **https://www.reddit.com/prefs/apps** (choose "Desktop site" on a phone).
 2. Scroll to the bottom and tap **"create another app…"** (or "are you a developer? create an app").
