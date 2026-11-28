@@ -317,7 +317,7 @@ def search_reddit_json(client, keyword, max_pages, status, strict):
 TITLE_PATTERNS = {
     "frame rust": r"rust|rotted|rotting|crossmember|frame (recall|replace\w*|campaign|rot|crack)",
     "ball joint": r"ball ?joints?|\blbj\b|lower joint",
-    "exhaust manifold": r"exhaust manifold|manifold (leak|crack|stud|bolt|gasket)|exhaust (leak|tick)|ticking",
+    "exhaust manifold": r"exhaust manifold|manifold (leak|crack|stud|bolt|gasket)|exhaust (leak|tick)|\bticking",
     "secondary air pump": r"air (injection|pump)|secondary air|\baip\b|p24[0-9]{2}|p0418|p1443",
     "4WD front differential": (r"front diff\w*|differential|\bdiff\b|\badd\b|actuator|cv axle|front axle|"
                                r"(4wd|4x4|4 ?lo|4 ?hi)\b.{0,25}(not|won|issue|problem|light|flash|engag|grind|noise|clunk)"),
@@ -337,6 +337,10 @@ CLASSIFIED_SECTION = re.compile(r"classified|for sale|marketplace|vendor|wanted|
 def title_matches(keyword, title):
     if CLASSIFIED.search(title):
         return False
+    # "front differential": skip threads clearly about the REAR differential only.
+    if keyword == "4WD front differential" and re.search(r"\brear\b", title, re.I) \
+            and not re.search(r"\bfront\b", title, re.I):
+        return False
     return re.search(TITLE_PATTERNS.get(keyword, re.escape(keyword)), title, re.I) is not None
 
 
@@ -346,8 +350,11 @@ def find_first_gen_sections(client, base, tundra_only_site):
     otherwise we'd pick up first-gen 4Runners, Supras, etc."""
     soup = BeautifulSoup(client.get(f"{base}/forums/").text, "html.parser")
     sections = []
+    find_first_gen_sections.seen = []      # remembered for the status report
     for a in soup.select("a[href*='/forums/']"):
         text = a.get_text(" ", strip=True)
+        if text and text not in find_first_gen_sections.seen:
+            find_first_gen_sections.seen.append(text)
         href = urljoin(base, a.get("href", "")).split("?")[0].split("#")[0]
         if (FIRST_GEN_SECTION.search(text) and (tundra_only_site or re.search(r"tundra", text, re.I))
                 and not CLASSIFIED_SECTION.search(text)
@@ -448,7 +455,7 @@ def crawl_forum(client, name, base, max_pages, status, strict):
         candidates = {}   # keyword -> [(title, url, date)]
         sections = find_first_gen_sections(client, base, "tundra" in base.lower())
         if sections:
-            status.note(name, f"browsing {len(sections)} first-gen section(s)")
+            status.note(name, f"browsing {len(sections)} first-gen section(s): " + ", ".join(sections[:5]))
             listed = []
             for sec in sections:
                 listed += list_section_threads(client, sec, max_pages)
@@ -456,7 +463,9 @@ def crawl_forum(client, name, base, max_pages, status, strict):
                 candidates[kw] = [t for t in listed if title_matches(kw, t[0])]
             method, in_first_gen = "browse 1st-gen section", True
         else:
-            status.note(name, "no first-gen Tundra section found; used RSS feed (recent threads only)")
+            seen = ", ".join(getattr(find_first_gen_sections, "seen", [])[:40]) or "none"
+            status.note(name, "no first-gen Tundra section found; used RSS feed (recent threads only). "
+                              f"Sections seen: {seen}")
             for kw in KEYWORDS:
                 candidates[kw] = forum_thread_links_from_rss(client, base, kw)
             method, in_first_gen = "RSS", False
@@ -532,7 +541,7 @@ class Status:
     def markdown(self):
         lines = ["| Source | Status | Threads found | Method | Notes |", "|---|---|---|---|---|"]
         for label, d in self.data.items():
-            notes = "; ".join(d["notes"][:3]).replace("|", "/") or "-"
+            notes = "; ".join(d["notes"][:4]).replace("|", "/") or "-"
             lines.append(f"| {label} | {d['state']} | {d['rows']} | "
                          f"{', '.join(sorted(d['methods'])) or '-'} | {notes} |")
         return "\n".join(lines)
